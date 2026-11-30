@@ -293,7 +293,7 @@ static struct {
     volatile uint8_t alt;        /* the output's streaming interface: 1 = the host plays */
     uint8_t go;                  /* primed: uac_play reads the ring */
     uint32_t pos;                /* the read position's fraction, Q16 */
-    float err;                   /* the fill's distance from UO_TGT, smoothed (frames) */
+    int32_t err;                 /* the fill's distance from UO_TGT, smoothed (frames, Q8) */
     uint32_t pkts, frames, underruns, overruns, starts;
 } uo;
 #endif
@@ -2115,13 +2115,13 @@ static void uo_service(void)                            /* an EP4 OUT packet int
     sie_wr(S_RXCSR2, csr >> 8);
 }
 
-/* audio ISR, after the render: the computer's audio added to the block (24-bit, as the I2S takes it), at gain
- * gain_q12 (4096 = as sent), resampled from the ring: the read rate is 44.1 / 44.1176 kHz and steered by how far
- * the fill at a render's start is from UO_TGT (a frame's error: 1/32768 faster or slower) */
+/* audio ISR: the computer's audio added to the block, at gain_q12 / 16 (16 = as sent, at Q15), resampled from the
+ * ring: the read rate is 44.1 / 44.1176 kHz, steered by how far the fill at a render's start is from UO_TGT.
+ * (Felucca's uac_play in integers: this build links no soft-float helpers. err: frames, Q8, smoothed 1/20.) */
 static __attribute__((noinline)) void uac_play(int32_t *out, uint32_t n, uint32_t gain_q12)
 {
     uint32_t r = uo_r, fill = uo_w - r, i, pos = uo.pos, step;
-    float g = (float)gain_q12 * (1.0f / 16.0f), adj;            /* 16-bit to 24-bit (x 256), x gain / 4096 */
+    int32_t adj;
     if (!uo.alt || !usb.config) {
         uo.go = 0;
         return;
@@ -2131,15 +2131,15 @@ static __attribute__((noinline)) void uac_play(int32_t *out, uint32_t n, uint32_
             return;                                     /* priming */
         r = uo_w - UO_TGT;                              /* start at the target: the excess is old */
         pos = 0;
-        uo.err = 0.0f;
+        uo.err = 0;
         uo.go = 1;
         fill = UO_TGT;
     }
-    uo.err += ((float)fill - (float)UO_TGT - uo.err) * 0.05f;
-    adj = uo.err * 2.0f;                                /* Q16 per frame of error */
-    adj = adj > 400.0f ? 400.0f : adj < -400.0f ? -400.0f : adj;
-    step = (uint32_t)(65510.0f + adj);                  /* 65536 x 44100 / 44117.6 */
-    if (fill < (uint32_t)(((uint64_t)n * step) >> 16) + 2u) {
+    uo.err += ((((int32_t)fill - (int32_t)UO_TGT) * 256) - uo.err) / 20;
+    adj = (uo.err * 2) / 256;                           /* Q16 per frame of error */
+    adj = adj > 400 ? 400 : adj < -400 ? -400 : adj;
+    step = (uint32_t)(65510 + adj);                     /* 65536 x 44100 / 44117.6 */
+    if (fill < ((n * step) >> 16) + 2u) {
         uo.underruns++;                                 /* ran dry: prime again */
         uo.go = 0;
         RING_PUBLISH();
@@ -2148,12 +2148,12 @@ static __attribute__((noinline)) void uac_play(int32_t *out, uint32_t n, uint32_
     }
     RING_PUBLISH();
     for (i = 0; i < n; i++) {
-        uint32_t k = pos >> 16, a = uo_ring[(r + k) & (UO_N - 1u)], b = uo_ring[(r + k + 1u) & (UO_N - 1u)];
-        float fr = (float)(pos & 0xFFFFu) * (1.0f / 65536.0f);
-        float l = (float)(int16_t)a + ((float)(int16_t)b - (float)(int16_t)a) * fr;
-        float rr = (float)(int16_t)(a >> 16) + ((float)(int16_t)(b >> 16) - (float)(int16_t)(a >> 16)) * fr;
-        out[2u * i] += (int32_t)(l * g);
-        out[2u * i + 1u] += (int32_t)(rr * g);
+        const uint32_t k = pos >> 16, a = uo_ring[(r + k) & (UO_N - 1u)], b = uo_ring[(r + k + 1u) & (UO_N - 1u)];
+        const int32_t fr = (int32_t)((pos & 0xFFFFu) >> 1);                     /* Q15 */
+        const int32_t al = (int16_t)a, bl = (int16_t)b, ar = (int16_t)(a >> 16), br = (int16_t)(b >> 16);
+        const int32_t l = al + (((bl - al) * fr) >> 15), rr = ar + (((br - ar) * fr) >> 15);
+        out[2u * i] += (l * (int32_t)gain_q12) >> 4;
+        out[2u * i + 1u] += (rr * (int32_t)gain_q12) >> 4;
         pos += step;
     }
     RING_PUBLISH();
